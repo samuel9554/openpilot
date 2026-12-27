@@ -746,7 +746,8 @@ class StarShellSession(TeslaSpeedActions):
         return capability(cp) is not None
       if group == "vehicle":
         from opendbc.car.toyota.interface import toyota_auto_hold_supported
-        return toyota_auto_hold_supported(cp)
+        from openpilot.starpilot.car.mazda import interceptor_settings
+        return toyota_auto_hold_supported(cp) or interceptor_settings.available(cp)
       if group == "lane_change":
         return not cp.notCar and not cp.passive and not cp.dashcamOnly
       if group == "switchback_wheel":
