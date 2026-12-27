@@ -1,3 +1,6 @@
+from unittest.mock import patch
+
+import numpy as np
 import pytest
 
 from opendbc.car import gen_empty_fingerprint, structs
@@ -6,6 +9,7 @@ from opendbc.car.mazda.values import CAR, MazdaFlags
 from opendbc.car.structs import CarParams
 from opendbc.safety.tests.common import CANPackerSafety
 from opendbc.safety.tests.libsafety.libsafety_py import libsafety, make_CANPacket
+from openpilot.common.params import Params
 
 
 def setup_mode(flags, experience=0):
@@ -71,17 +75,141 @@ def test_ti2_yields_to_opposing_driver_at_the_panda_rates(candidate, gen, dbc, d
   assert update(direction * 1600) == 90
 
 
-def test_original_ti_requires_ready_feedback_and_disables_stock_torque():
-  setup_mode(MazdaFlags.GEN1 | MazdaFlags.TORQUE_INTERCEPTOR)
+TI1_FLAGS = MazdaFlags.GEN1 | MazdaFlags.TORQUE_INTERCEPTOR
+
+
+class DualMotor:
+  """Runs the Mazda host code against Panda, including the frames Panda rejects."""
+  EPS, TI = 0x243, 0x249
+
+  def __init__(self):
+    setup_mode(TI1_FLAGS)
+    libsafety.set_controls_allowed(True)
+    self.packer = CANPackerSafety("mazda_interceptor_2017")
+    with patch.object(Params, "get_bool", side_effect=lambda key: key == "TorqueInterceptorEnabled"):
+      cp = CarInterface.get_params(CAR.MAZDA_6, gen_empty_fingerprint(), [], False, False, False)
+    self.ci = CarInterface(cp)
+    self.ci.update([])  # Register the signals the Mazda state reader needs.
+    self.returned = []
+    self.step = 0
+
+  def update(self, torque, driver=0, blocked=False, state=3, active=True):
+    """Returns (EPS torque, TI torque, rejected addresses)."""
+    self.step += 1
+    libsafety.set_timer(self.step * 10_000)
+    feedback = self.packer.make_can_msg("TI_FEEDBACK", 1, {"STATE": state, "TI_TORQUE_SENSOR": driver})
+    assert libsafety.safety_rx_hook(make_CANPacket(feedback[0], feedback[2], feedback[1]))
+    now_ns = self.step * 10_000_000
+    frames = [feedback, self.packer.make_can_msg("STEER_RATE", 0, {"LKAS_BLOCK": blocked}), *self.returned]
+    self.ci.update([(now_ns, frames)])
+    cc = structs.CarControl(latActive=active)
+    cc.actuators.torque = float(torque)
+    _, messages = self.ci.CC.update(cc.as_reader(), self.ci.CS, now_ns)
+    self.returned = []
+    output = {}
+    for addr, data, bus in messages:
+      if addr in (self.EPS, self.TI):
+        output[addr] = ((data[0] & 0xF) << 8) + data[1] - 2048
+        if not libsafety.safety_tx_hook(make_CANPacket(addr, bus, data)):
+          self.returned.append((addr, data, bus + 192))
+    return output[self.EPS], output[self.TI], {frame[0] for frame in self.returned}
+
+
+@pytest.mark.parametrize("name,bus,step", [("CAM_LKAS", 0, 10), ("CAM_LKAS2", 1, 6)])
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_original_ti_limits_each_motor_separately(name, bus, step, direction):
+  setup_mode(TI1_FLAGS)
   packer = CANPackerSafety("mazda_interceptor_2017")
+  other = ("CAM_LKAS2", 1, 6) if name == "CAM_LKAS" else ("CAM_LKAS", 0, 10)
+
+  def send(torque, motor=(name, bus)):
+    torque = int(torque) * direction
+    values = {"LKAS_REQUEST": torque} | ({"CHKSUM": torque} if motor[0] == "CAM_LKAS2" else {})
+    return bool(libsafety.safety_tx_hook(packer.make_can_msg_safety(motor[0], motor[1], values)))
+
+  def feedback(**fields):
+    for _ in range(6):  # Fill the driver torque history.
+      assert libsafety.safety_rx_hook(packer.make_can_msg_safety("TI_FEEDBACK", 1, {"STATE": 3, "TI_TORQUE_SENSOR": 0} | fields))
+
+  assert send(0)
+  assert not send(1)
   libsafety.set_controls_allowed(True)
-  stock = packer.make_can_msg_safety("CAM_LKAS", 0, {"LKAS_REQUEST": 1})
-  request = packer.make_can_msg_safety("CAM_LKAS2", 1, {"LKAS_REQUEST": 5, "CHKSUM": 5})
-  assert not libsafety.safety_tx_hook(stock)
-  assert not libsafety.safety_tx_hook(request)
-  feedback = packer.make_can_msg_safety("TI_FEEDBACK", 1, {"STATE": 3})
-  assert libsafety.safety_rx_hook(feedback)
-  assert libsafety.safety_tx_hook(request)
+  assert not send(1)  # The TI has not reported that it is ready.
+  feedback()
+  assert not send(step + 1)
+
+  # The other motor stays at zero and must not disturb this ramp.
+  tick = 0
+  for torque in range(step, 601, step):
+    tick += 1
+    libsafety.set_timer(tick * 10_000)
+    assert send(torque) and send(0, other[:2])
+  assert not send(601)
+  assert not send(600)  # A violation restarts the ramp from zero.
+  assert send(0, other[:2]) and send(other[2], other[:2])
+
+  for torque in range(step, 601, step):
+    tick += 1
+    libsafety.set_timer(tick * 10_000)
+    assert send(torque)
+  feedback(TI_TORQUE_SENSOR=-30 * direction)
+  assert not send(600)  # The driver opposes the motor, so holding torque is a violation.
+  libsafety.set_controls_allowed(False)
+  assert not send(1) and send(0)
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_dual_motor_reaches_full_torque_and_yields_to_driver(direction):
+  car = DualMotor()
+  outputs = [car.update(direction) for _ in range(110)]
+  assert outputs[0] == (10 * direction, 6 * direction, set())
+  assert outputs[-1] == (600 * direction, 600 * direction, set())
+  assert not any(rejected for _, _, rejected in outputs)
+  outputs = [car.update(direction, driver=-30 * direction) for _ in range(50)]
+  assert outputs[23][0] == 0 and outputs[39][1] == 0
+  assert not any(rejected for _, _, rejected in outputs)
+  assert car.update(direction, driver=30 * direction) == (10 * direction, 6 * direction, set())
+
+
+def test_dual_motor_eps_waits_for_lkas_and_both_stop_without_ti():
+  car = DualMotor()
+  assert [car.update(1, blocked=True)[:2] for _ in range(3)] == [(0, 6), (0, 12), (0, 18)]
+  assert [car.update(1)[:2] for _ in range(3)] == [(10, 24), (20, 30), (30, 36)]
+  assert car.update(1, blocked=True) == (0, 42, set())
+  car.update(1)
+  assert car.update(1, state=2) == (0, 0, set())
+  assert car.update(1, active=False) == (0, 0, set())
+
+
+def test_dual_motor_commands_always_satisfy_panda():
+  car = DualMotor()
+  rng = np.random.default_rng(0)
+  torque, driver, blocked, state, active = 0., 0., False, 3, True
+  peak = 0
+  for _ in range(20_000):
+    torque = np.clip(torque + rng.normal(0, 0.08), -1, 1) if rng.random() > 0.002 else rng.choice([-1., 1.])
+    driver = np.clip(driver * 0.98 + rng.normal(0, 3), -85, 85) if rng.random() > 0.002 else rng.choice([-60., 60.])
+    blocked ^= rng.random() < 0.003
+    active ^= rng.random() < 0.003
+    state = 3 if rng.random() > 0.002 else 2
+    eps, ti, rejected = car.update(torque, int(driver), blocked, state, active)
+    assert not rejected
+    assert not (eps and (blocked or not active or state != 3))
+    peak = max(peak, abs(eps))
+  assert peak == 600
+
+
+@pytest.mark.parametrize("name,bus,addr", [("CAM_LKAS", 0, 0x243), ("CAM_LKAS2", 1, 0x249)])
+def test_dual_motor_recovers_after_panda_rejects_a_command(name, bus, addr):
+  car = DualMotor()
+  for _ in range(110):
+    car.update(1)
+  # Clear one Panda rate history while the host still holds full torque.
+  assert not libsafety.safety_tx_hook(car.packer.make_can_msg_safety(name, bus, {"LKAS_REQUEST": 601, "CHKSUM": 601 if bus else 0}))
+  outputs = [car.update(1) for _ in range(110)]
+  assert [rejected for _, _, rejected in outputs[:2]] == [{addr}, set()]
+  assert not any(rejected for _, _, rejected in outputs[1:])
+  assert outputs[-1][:2] == (600, 600)
 
 
 def test_contradictory_generation_flags_fail_closed():

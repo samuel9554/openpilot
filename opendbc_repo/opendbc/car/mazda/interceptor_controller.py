@@ -61,6 +61,13 @@ class CarController(CarControllerBase):
     apply_torque = 0
     ti_apply_torque = 0
 
+    # Panda clears its rate history when it rejects a command. Restart from zero so it accepts the next one.
+    if self.CP.flags & MazdaFlags.TORQUE_INTERCEPTOR:
+      if CS.eps_torque_rejected:
+        self.apply_torque_last = 0
+      if CS.ti_torque_rejected:
+        self.ti_apply_torque_last = 0
+
     if CC.latActive and CS.lkas_allowed_speed:
       # calculate steer and also set limits due to driver torque
       new_torque = int(round(CC.actuators.torque * self.ccp.STEER_MAX))
@@ -70,7 +77,9 @@ class CarController(CarControllerBase):
         new_torque = 0
       apply_torque = apply_driver_steer_torque_limits(new_torque, self.apply_torque_last, driver_torque, self.ccp)
       if self.CP.flags & MazdaFlags.TORQUE_INTERCEPTOR:
-        apply_torque = 0
+        # Hold the EPS at zero while it blocks LKAS so that it ramps in when it unblocks.
+        if not (CS.ti_lkas_allowed and CS.eps_lkas_allowed):
+          apply_torque = 0
         if CS.ti_lkas_allowed:
           ti_limits = self.ccp.ti_limits
           ti_new_torque = int(round(CC.actuators.torque * ti_limits.STEER_MAX))

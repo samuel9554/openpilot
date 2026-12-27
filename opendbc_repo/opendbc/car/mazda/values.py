@@ -70,8 +70,12 @@ class InterceptorControllerParams:
       self.STEER_DRIVER_FACTOR = 1         # from dbc
       self.STEER_ERROR_MAX = 350           # max delta between torque cmd and torque motor
 
+      if CP.flags & MazdaFlags.TORQUE_INTERCEPTOR:
+        # The EPS and TI steer together, so each must yield quickly to the driver. Panda enforces the same limits.
+        self.STEER_MAX = 600
+        self.STEER_DRIVER_MULTIPLIER = 40
       self.ti_limits = SimpleNamespace(STEER_MAX=600, STEER_DELTA_UP=6, STEER_DELTA_DOWN=15,
-                                       STEER_DRIVER_ALLOWANCE=15, STEER_DRIVER_MULTIPLIER=1, STEER_DRIVER_FACTOR=1)
+                                       STEER_DRIVER_ALLOWANCE=15, STEER_DRIVER_MULTIPLIER=40, STEER_DRIVER_FACTOR=1)
     if CP.flags & (MazdaFlags.GEN2 | MazdaFlags.GEN3):
       self.STEER_MAX = 8000
       self.STEER_DELTA_UP = 45              # torque increase per refresh

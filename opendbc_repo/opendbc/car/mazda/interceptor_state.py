@@ -33,6 +33,9 @@ class CarState(CarStateBase):
     self.ti_violation = 0
     self.ti_error = 0
     self.ti_lkas_allowed = False
+    self.eps_lkas_allowed = False
+    self.eps_torque_rejected = False
+    self.ti_torque_rejected = False
 
     self._prev_steering_angle = 0
 
@@ -80,6 +83,8 @@ class CarState(CarStateBase):
 
       ret.steeringPressed = abs(ret.steeringTorque) > LKAS_LIMITS.TI_STEER_THRESHOLD
       self.ti_lkas_allowed = (not self.ti_ramp_down and self.ti_state == TIState.RUN and not self.ti_violation and not self.ti_error)
+      self.eps_torque_rejected = any(can_parsers[Bus.loopback].vl_all["CAM_LKAS"]["LKAS_REQUEST"])
+      self.ti_torque_rejected = any(can_parsers[Bus.alt].vl_all["CAM_LKAS2"]["LKAS_REQUEST"])
     else:
       ret.steeringTorque = cp.vl["STEER_TORQUE"]["STEER_TORQUE_SENSOR"]
       ret.steeringPressed = abs(ret.steeringTorque) > LKAS_LIMITS.STEER_THRESHOLD
@@ -102,6 +107,7 @@ class CarState(CarStateBase):
 
     # Either due to low speed or hands off
     lkas_blocked = cp.vl["STEER_RATE"]["LKAS_BLOCK"] == 1
+    self.eps_lkas_allowed = not lkas_blocked
 
     if self.CP.minSteerSpeed > 0:
       # LKAS is enabled at 52kph going up and disabled at 45kph going down
@@ -234,8 +240,13 @@ class CarState(CarStateBase):
       cam_signals.append(("CAM_TRAFFIC_SIGNS", 0))
 
     dbc = interceptor_dbc(CP)
-    return {
+    parsers = {
       Bus.pt: CANParser(dbc, [], 0),
       Bus.body: CANParser(dbc, [], 1),
       Bus.cam: CANParser(dbc, cam_signals, 2),
     }
+    if CP.flags & MazdaFlags.GEN1 and CP.flags & MazdaFlags.TORQUE_INTERCEPTOR:
+      # Panda returns the commands it rejects on bus + 192.
+      parsers[Bus.loopback] = CANParser(dbc, [("CAM_LKAS", float("nan"))], 192)
+      parsers[Bus.alt] = CANParser(dbc, [("CAM_LKAS2", float("nan"))], 193)
+    return parsers

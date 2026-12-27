@@ -48,6 +48,10 @@ static bool radar_interceptor = false;
 static bool no_mrcc = false;
 static bool mazda_ti_ready = false;
 
+static int mazda_eps_desired_torque_last = 0;
+static int mazda_eps_rt_torque_last = 0;
+static uint32_t mazda_eps_ts_torque_check_last = 0;
+
 static bool mazda_param_supported(uint16_t param) {
   return (param == 0U) || ((param & 0x1U) && ((param & ~0x79U) == 0U)) ||
          ((param & ~0x80U) == 2U) || ((param & ~0x80U) == 4U);
@@ -163,14 +167,42 @@ static void mazda_interceptor_rx(const CANPacket_t *msg) {
   }
 }
 
+// The EPS and TI ramp independently. Keep the EPS rate history apart from the
+// shared history, which belongs to the TI when both motors steer.
+static bool mazda_eps_torque_cmd_checks(int desired, const TorqueSteeringLimits limits) {
+  const int ti_desired_torque_last = desired_torque_last;
+  const int ti_rt_torque_last = rt_torque_last;
+  const uint32_t ti_ts_torque_check_last = ts_torque_check_last;
+
+  desired_torque_last = mazda_eps_desired_torque_last;
+  rt_torque_last = mazda_eps_rt_torque_last;
+  ts_torque_check_last = mazda_eps_ts_torque_check_last;
+
+  const bool violation = steer_torque_cmd_checks(desired, -1, limits);
+
+  mazda_eps_desired_torque_last = desired_torque_last;
+  mazda_eps_rt_torque_last = rt_torque_last;
+  mazda_eps_ts_torque_check_last = ts_torque_check_last;
+
+  desired_torque_last = ti_desired_torque_last;
+  rt_torque_last = ti_rt_torque_last;
+  ts_torque_check_last = ti_ts_torque_check_last;
+  return violation;
+}
+
 static bool mazda_interceptor_tx(const CANPacket_t *msg) {
   const TorqueSteeringLimits stock_limits = {
     .max_torque = 800, .max_rate_up = 10, .max_rate_down = 25, .max_rt_delta = 300,
     .driver_torque_multiplier = 1, .driver_torque_allowance = 15, .type = TorqueDriverLimited,
   };
+  // With a TI, both motors steer together, so each must yield quickly to the driver.
+  const TorqueSteeringLimits eps_with_ti_limits = {
+    .max_torque = 600, .max_rate_up = 10, .max_rate_down = 25, .max_rt_delta = 300,
+    .driver_torque_multiplier = 40, .driver_torque_allowance = 15, .type = TorqueDriverLimited,
+  };
   const TorqueSteeringLimits ti_limits = {
     .max_torque = 600, .max_rate_up = 6, .max_rate_down = 15, .max_rt_delta = 225,
-    .driver_torque_multiplier = 1, .driver_torque_allowance = 15, .type = TorqueDriverLimited,
+    .driver_torque_multiplier = 40, .driver_torque_allowance = 15, .type = TorqueDriverLimited,
   };
   const TorqueSteeringLimits ti2_limits = {
     .max_torque = 8000, .max_rate_up = 45, .max_rate_down = 80, .max_rt_delta = 1688,
@@ -180,7 +212,11 @@ static bool mazda_interceptor_tx(const CANPacket_t *msg) {
   bool tx = true;
   if (msg_matches(msg, MAZDA_LKAS, MAZDA_MAIN)) {
     const int desired = ((int)(msg->data[0] & 0xFU) << 8) + msg->data[1] - 2048;
-    tx = torque_interceptor ? desired == 0 : !steer_torque_cmd_checks(desired, -1, stock_limits);
+    if (torque_interceptor) {
+      tx = (desired == 0 || mazda_ti_ready) && !mazda_eps_torque_cmd_checks(desired, eps_with_ti_limits);
+    } else {
+      tx = !steer_torque_cmd_checks(desired, -1, stock_limits);
+    }
   } else if (msg_matches(msg, MAZDA_TI_LKAS, MAZDA_AUX)) {
     if (gen1) {
       const int desired = ((int)(msg->data[0] & 0xFU) << 8) + msg->data[1] - 2048;
@@ -260,6 +296,9 @@ static safety_config mazda_interceptor_init(uint16_t param) {
 };
 
   mazda_ti_ready = false;
+  mazda_eps_desired_torque_last = 0;
+  mazda_eps_rt_torque_last = 0;
+  mazda_eps_ts_torque_check_last = 0;
 
   gen1 = GET_FLAG(param, MAZDA_FLAG_GEN1);
   gen2 = GET_FLAG(param, MAZDA_FLAG_GEN2);
